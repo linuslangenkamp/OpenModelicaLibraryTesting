@@ -9,7 +9,7 @@ if [[ -x "$SIBLING_OMC" ]]; then
 fi
 STATE="$DEPLOYMENT/state"
 RESULTS="$DEPLOYMENT/results"
-VENV="$STATE/venv"
+VENV="${OMLIB_VENV:-$STATE/venv}"
 HOME_DIR="$STATE/home"
 LIBRARIES="$HOME_DIR/.openmodelica/libraries"
 REFS="$STATE/references"

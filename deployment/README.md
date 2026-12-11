@@ -41,6 +41,23 @@ never clones this `OpenModelicaLibraryTesting` checkout.
 
 ## Runs
 
+For MSL 4.1.0 with compiler/simulation defaults, reference comparisons, and a
+text/CSV summary, use an environment with the repository requirements:
+
+```sh
+/path/to/venv/bin/python deployment/msl410.py --check
+/path/to/venv/bin/python deployment/msl410.py --jobs 4 --name msl410-defaults
+```
+
+This uses the existing `master` preset, omits the config's optimization override,
+and suppresses the harness's matching/index-reduction overrides. Model experiment
+annotations and normal harness fallback/comparison tolerances remain in effect.
+`--omc PATH` selects another installed compiler. `--resume --name NAME` resumes
+an interrupted run; `--summary-only --name NAME` only reads saved results.
+The output includes `summary.txt`, `summary.json`, `models.csv`, `failures.csv`,
+and the standard library HTML under `deployment/results/NAME/`.
+`run.sh` accepts `OMLIB_VENV` to use an alternate Python environment.
+
 The default is two parallel tests, suitable for a laptop:
 
 ```sh
@@ -180,6 +197,40 @@ omits unusable references only from its temporary config, allowing the existing
 `test.py` to finish and create its standard HTML with verification left empty.
 
 ## Compare two compiler revisions
+
+To compare clean master with **uncommitted unified-scaling changes**, snapshot
+the candidate without changing the source checkout or its index:
+
+```sh
+/path/to/venv/bin/python deployment/compare.py \
+  --repo ../OpenModelica --baseline origin/master --candidate-worktree \
+  --include-file OMCompiler/SimulationRuntime/c/simulation/solver/scaling.c \
+  --include-file OMCompiler/SimulationRuntime/c/simulation/solver/scaling.h \
+  --include-file SCALING_PROPOSAL.md \
+  --defaults --name scaling-defaults --jobs 2 --build-jobs 8
+```
+
+This builds clean baseline and candidate installations separately in Release
+mode and runs MSL 4.1.0 plus the installed Buildings `master` configuration.
+`--defaults` leaves solver/backend choices and optimization flags at tool
+defaults; experiment annotations and the normal reference-comparison tolerances
+remain active. No untracked files are captured unless explicitly included;
+submodule working changes and build directories are excluded. Both builds use
+the committed submodule versions.
+
+Use `--prepare-only` to save the patch, selected files and fingerprints without
+building or running models. Continue that named snapshot with the same command
+plus `--resume`, omitting `--prepare-only`. Resume uses the original saved
+snapshot even if the source worktree has since changed. `--report-only --name
+NAME` regenerates results without running models. The invoking virtual
+environment is passed to `run.sh`.
+
+The paired report includes `libraries.csv` / `libraries.json` with simulation
+and verification fixes/regressions, timeouts, missing-reference counts, and
+speedup on models that both builds verified. `models.csv` contains the paired
+per-model outcomes, diagnostics and timings; `summary.md` and the standard HTML
+reports provide the readable results. The aggregate table also retains speed
+on all common completed simulations, separately from verified-model speed.
 
 `compare.py` builds two committed OpenModelica revisions and runs the existing
 library tester with the same libraries, references and settings on both. The

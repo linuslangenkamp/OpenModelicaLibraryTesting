@@ -22,6 +22,7 @@ ROOT = DEPLOYMENT.parent
 STATE = DEPLOYMENT / "state"
 RESULTS = DEPLOYMENT / "results"
 SOLVERS = {
+    "default": "",
     "cvode": "-s=cvode",
     "gbode-radauIIA3": "-s=gbode -gbm=radauIIA3 -gbnls=internal",
     "dassl": "-s=dassl",
@@ -163,18 +164,64 @@ def compiler(path):
         path = path / ("omc" if (path / "omc").is_file() else "bin/omc")
     prefix = path.parent.parent
     files = [("bin/omc", path)]
-    for relative in ("lib/omc", "include/omc", "share/omc"):
+    for relative in ("lib", "include/omc", "share/omc"):
         files.extend((str(item.relative_to(prefix)), item) for item in (prefix / relative).rglob("*")
                      if item.is_file() and item.suffix != ".pyc")
     return {"path": str(path), "version": output([path, "--version"]), "sha256": digest(files)}
 
 
-def build(args, revision, directory, log):
+def snapshot_worktree(args, directory, resume):
+    snapshot = directory / "candidate-worktree"
+    files = [Path(path) for path in args.include_file]
+    if any(path.is_absolute() or ".." in path.parts or ".git" in path.parts for path in files):
+        raise ValueError("--include-file requires paths inside --repo")
+    patch = snapshot / "changes.diff"
+    if not resume:
+        snapshot.mkdir(parents=True, exist_ok=True)
+        patch.write_bytes(subprocess.check_output(["git", "-C", args.repo, "diff", "--binary",
+                          "--full-index", "--ignore-submodules=all", "HEAD"], timeout=60))
+        for path in files:
+            if not (args.repo / path).is_file() or (args.repo / path).is_symlink():
+                raise ValueError(f"included file is missing or is a symlink: {path}")
+            tracked = subprocess.run(["git", "-C", args.repo, "ls-files", "--error-unmatch", "--", path],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            if tracked.returncode == 0:
+                raise ValueError(f"--include-file is only for untracked files: {path}")
+            target = snapshot / "untracked" / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(args.repo / path, target)
+    if not patch.read_bytes() and not files:
+        raise ValueError("candidate worktree has no selected changes")
+    return {"files": [str(path) for path in files],
+            "sha256": digest([("changes.diff", patch),
+                       *((str(path), snapshot / "untracked" / path) for path in files)])}
+
+
+def build(args, revision, directory, log, snapshot=None):
     source = directory / "source"
     if not source.exists():
         run(["git", "clone", "--no-hardlinks", "--no-checkout", args.repo, source],
             log, args.build_timeout)
     run(["git", "-C", source, "checkout", "--detach", revision], log, args.build_timeout)
+    upstream = subprocess.run(["git", "-C", args.repo, "config", "--get", "remote.origin.url"],
+                              capture_output=True, text=True, timeout=60)
+    if upstream.returncode == 0:
+        run(["git", "-C", source, "remote", "set-url", "origin", upstream.stdout.strip()], log, args.build_timeout)
+    if snapshot:
+        patch = snapshot / "changes.diff"
+        if patch.stat().st_size:
+            command = ["git", "-C", source, "apply", "--binary"]
+            check = subprocess.run([*command, "--check", patch], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            if check.returncode == 0:
+                run([*command, patch], log, args.build_timeout)
+            elif subprocess.run([*command, "--reverse", "--check", patch],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode:
+                raise ValueError("candidate snapshot cannot be applied to its private build clone")
+        for path in (snapshot / "untracked").rglob("*"):
+            if path.is_file():
+                target = source / path.relative_to(snapshot / "untracked")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
     run(["git", "-C", source, "submodule", "update", "--init", "--recursive",
          f"--jobs={args.build_jobs}"], log, args.build_timeout)
     build_dir = source / "build_cmake"
@@ -207,6 +254,7 @@ def model_results(name):
             lines = [line.strip() for line in diagnostics.splitlines() if line.strip()]
             reason = " | ".join(lines[-3:])[-500:] or "failed before simulation completed"
         result[library, model] = {
+            "phase": phase,
             "simulates": "yes" if phase >= 6 else "no", "verifies": verifies,
             "simulation_s": stat.get("sim"),
             "translation_build_s": sum(stat.get(key) or 0 for key in
@@ -217,8 +265,31 @@ def model_results(name):
     return result
 
 
+def paired_metrics(before, after):
+    common = before.keys() & after.keys()
+    verified = [key for key in common if before[key]["verifies"] == after[key]["verifies"] == "yes"]
+    before_seconds = sum(before[key]["simulation_s"] or 0 for key in verified)
+    after_seconds = sum(after[key]["simulation_s"] or 0 for key in verified)
+    result = {"models_before": len(before), "models_after": len(after),
+              "common_verified": len(verified),
+              "verified_simulation_speedup": before_seconds / after_seconds if after_seconds else None}
+    for label, data in (("before", before), ("after", after)):
+        result.update({f"simulated_{label}": sum(value["simulates"] == "yes" for value in data.values()),
+                       f"verified_{label}": sum(value["verifies"] == "yes" for value in data.values()),
+                       f"failed_{label}": sum(value["simulates"] != "yes" for value in data.values()),
+                       f"no_reference_{label}": sum(value["verifies"] == "no reference" for value in data.values()),
+                       f"verification_incomplete_{label}": sum(value["verifies"] in ("not completed", "invalid (zero variables)") for value in data.values()),
+                       f"reference_differences_{label}": sum(value["verifies"] == "no" for value in data.values()),
+                       f"timeouts_{label}": sum(value["reason"] == "timeout" for value in data.values())})
+    for field in ("simulates", "verifies"):
+        result[f"{field}_regressions"] = sum(before[key][field] == "yes" and after[key][field] != "yes" for key in common)
+        result[f"{field}_fixes"] = sum(before[key][field] != "yes" and after[key][field] == "yes" for key in common)
+    return result
+
+
 def report(manifest, destination):
     rows = []
+    libraries = []
     summary = ["# Compiler comparison", "", "Exact inputs and commands: `manifest.json`.", "",
                "Times are seconds. Speedup uses only models simulated by both versions; "
                "timeout costs remain in total execution time. Each model is translated and compiled once per "
@@ -229,6 +300,10 @@ def report(manifest, destination):
     for solver in manifest["settings"]["solvers"]:
         before = model_results(f"{manifest['name']}-baseline-{solver}")
         after = model_results(f"{manifest['name']}-candidate-{solver}")
+        for library in sorted({key[0] for key in before.keys() | after.keys()}):
+            metrics = paired_metrics({key: value for key, value in before.items() if key[0] == library},
+                                     {key: value for key, value in after.items() if key[0] == library})
+            libraries.append({"library": library, "solver": solver, **metrics})
         common = [key for key in before.keys() & after.keys()
                   if before[key]["simulates"] == after[key]["simulates"] == "yes"]
         before_time = sum(before[key]["simulation_s"] or 0 for key in common)
@@ -245,6 +320,22 @@ def report(manifest, destination):
                 row.update({label + "_" + key: value for key, value in data.get((library, model), {
                     "simulates": "missing", "verifies": "missing", "reason": "no result"}).items()})
             rows.append(row)
+    if libraries:
+        with (destination / "libraries.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(libraries[0]))
+            writer.writeheader()
+            writer.writerows(libraries)
+        save(destination / "libraries.json", libraries)
+    summary += ["", "## Library robustness and verified-model speed", "",
+                "Speedup below uses only models verified against references by both builds. Missing references are not passes.", "",
+                "| Library | Solver | Simulates before/after | Verifies before/after | Simulation fixes/regressions | Verification fixes/regressions | Common verified | Verified speedup |",
+                "|---|---|---:|---:|---:|---:|---:|---:|"]
+    for row in libraries:
+        speedup = row["verified_simulation_speedup"]
+        summary.append(f"| {row['library']} | {row['solver']} | {row['simulated_before']}/{row['simulated_after']} | "
+                       f"{row['verified_before']}/{row['verified_after']} | {row['simulates_fixes']}/{row['simulates_regressions']} | "
+                       f"{row['verifies_fixes']}/{row['verifies_regressions']} | {row['common_verified']} | "
+                       + (f"{speedup:.3f}x" if speedup is not None else "—") + " |")
     if rows:
         with (destination / "models.csv").open("w", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
@@ -267,9 +358,13 @@ def report(manifest, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", type=Path, help="local OpenModelica Git checkout; committed revisions only")
+    parser.add_argument("--repo", type=Path, help="local OpenModelica Git checkout")
     parser.add_argument("--baseline", default="origin/master")
     parser.add_argument("--candidate", help="branch, commit, or fetched PR ref")
+    parser.add_argument("--candidate-worktree", action="store_true", help="freeze tracked worktree changes at HEAD")
+    parser.add_argument("--include-file", action="append", default=[], help="explicit untracked candidate file, relative to --repo")
+    parser.add_argument("--defaults", action="store_true", help="use default solver/backend/optimization settings on both builds")
+    parser.add_argument("--prepare-only", action="store_true", help="freeze inputs without building or running models")
     parser.add_argument("--baseline-omc", type=Path, help="use an existing install instead of building")
     parser.add_argument("--candidate-omc", type=Path)
     parser.add_argument("--fetch", action="store_true", help="fetch origin before resolving revisions")
@@ -290,6 +385,16 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--report-only", action="store_true")
     args = parser.parse_args()
+    if args.candidate_worktree:
+        if args.candidate or not args.repo or args.baseline_omc:
+            parser.error("--candidate-worktree requires --repo and cannot be combined with --candidate or installed compilers")
+        args.candidate = "HEAD"
+    elif args.include_file:
+        parser.error("--include-file requires --candidate-worktree")
+    if args.defaults:
+        if args.solver or args.runtime_flags or args.compiler_flags not in ("", "--simCodeTarget=C"):
+            parser.error("--defaults cannot be combined with custom compiler/runtime flags")
+        args.solvers, args.compiler_flags = "default", ""
     if (args.resume or args.report_only) and not args.name:
         parser.error("--resume/--report-only requires --name")
     if min(args.build_timeout, args.run_timeout) <= 0:
@@ -313,6 +418,8 @@ def main():
     lock = (STATE / "compare.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", CARGO_BUILD_JOBS=str(args.build_jobs))
+    if sys.prefix != sys.base_prefix:
+        os.environ.setdefault("OMLIB_VENV", sys.prefix)
     unknown = set(args.solvers.split(",")) - SOLVERS.keys() - {""}
     if unknown:
         parser.error("unknown solver(s): " + ", ".join(sorted(unknown)))
@@ -325,20 +432,29 @@ def main():
     if not solvers:
         parser.error("select at least one solver")
     entries = select_config(args)
+    if args.defaults:
+        for entry in entries:
+            entry.pop("optlevel", None)
+            entry["customCommands"] = ["getVersion()"]
     build_root = (args.build_root.resolve() / args.name if args.build_root else directory / "builds").resolve()
     revisions = {}
     requested = {"repo": str(args.repo.resolve()) if args.repo else None,
-                 "baseline": args.baseline, "candidate": args.candidate}
+                 "baseline": args.baseline, "candidate": args.candidate,
+                 "candidate_worktree": args.candidate_worktree}
     saved = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
+    if saved and not args.resume:
+        raise ValueError(f"comparison {args.name} exists; use --resume or a new --name")
     if args.repo:
         args.repo = args.repo.resolve()
         if args.fetch and not args.resume:
             run(["git", "-C", args.repo, "fetch", "origin"], directory / "fetch.log", args.build_timeout)
         revisions = saved["settings"]["revisions"] if args.resume and saved else {label: output(["git", "-C", args.repo, "rev-parse", "--verify", ref + "^{commit}"])
                      for label, ref in (("baseline", args.baseline), ("candidate", args.candidate))}
-    if revisions and len(set(revisions.values())) == 1:
+    snapshot = snapshot_worktree(args, directory, args.resume and saved is not None) if args.candidate_worktree else None
+    if revisions and len(set(revisions.values())) == 1 and not snapshot:
         raise ValueError("baseline and candidate resolve to the same commit; commit the candidate changes first")
-    settings = {"requested": requested, "revisions": revisions, "libraries": entries, "solvers": solvers,
+    settings = {"requested": requested, "revisions": revisions, "candidate_snapshot": snapshot,
+                "libraries": entries, "solvers": solvers,
                 "compiler_flags": args.compiler_flags, "runtime_flags": args.runtime_flags,
                 "cmake": CMAKE + args.cmake_arg, "build_root": str(build_root), "jobs": args.jobs,
                 "harness": digest((path, ROOT / path) for path in
@@ -359,6 +475,16 @@ def main():
         save(manifest_path, manifest)
     config = directory / "libraries.json"
     save(config, entries)
+    if args.prepare_only:
+        fingerprint = inputs(entries)
+        if "inputs_sha256" in manifest and manifest["inputs_sha256"] != fingerprint:
+            raise ValueError("installed library sources or references changed; use a new --name")
+        manifest["inputs_sha256"] = fingerprint
+        save(manifest_path, manifest)
+        print(f"Prepared {manifest_path}\nBaseline: {revisions.get('baseline')}\n"
+              f"Candidate base: {revisions.get('candidate')}\nCandidate snapshot: {snapshot}\n"
+              "No builds or models started. Repeat with --resume and omit --prepare-only to run.")
+        return
     for label in ("baseline", "candidate"):
         existing = getattr(args, label + "_omc")
         previous = manifest["compilers"].get(label)
@@ -368,7 +494,8 @@ def main():
         if current is None:
             build_dir = build_root / label
             build_dir.mkdir(parents=True, exist_ok=True)
-            current = build(args, revisions[label], build_dir, directory / (label + "-build.log"))
+            candidate_snapshot = directory / "candidate-worktree" if label == "candidate" and snapshot else None
+            current = build(args, revisions[label], build_dir, directory / (label + "-build.log"), candidate_snapshot)
         manifest["compilers"][label] = current
         save(manifest_path, manifest)
     if not (STATE / "setup.complete").is_file():
