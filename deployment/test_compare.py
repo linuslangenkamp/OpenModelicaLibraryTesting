@@ -122,6 +122,43 @@ install(PROGRAMS omc DESTINATION bin)
             self.assertEqual(subprocess.run([sys.executable, str(deployment / "compare.py"), "--name", "test", "--report-only"],
                                             capture_output=True, timeout=60).returncode, 0)
 
+    def test_fork_candidate_merge_base_and_library_set(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            git = lambda *args, cwd=root: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                                                          *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+            upstream, fork, repo = root / "upstream", root / "fork", root / "repo"
+            git("init", "-q", "-b", "master", str(upstream))
+            git("commit", "-q", "--allow-empty", "-m", "base", cwd=upstream)
+            base = git("rev-parse", "HEAD", cwd=upstream)
+            git("clone", "-q", str(upstream), str(fork))
+            git("switch", "-q", "-c", "feature", cwd=fork)
+            git("commit", "-q", "--allow-empty", "-m", "feature", cwd=fork)
+            feature = git("rev-parse", "HEAD", cwd=fork)
+            git("commit", "-q", "--allow-empty", "-m", "later master", cwd=upstream)
+            git("clone", "-q", str(upstream), str(repo))
+            deployment = root / "harness/deployment"
+            deployment.mkdir(parents=True)
+            shutil.copy2(HERE / "compare.py", deployment / "compare.py")
+            for relative in ("deployment/run.sh", "deployment/setup.sh", "test.py", "testmodel.py", "shared.py",
+                             "omcommon.py", "report.py", "library.html.tpl", "overview.html.tpl"):
+                (root / "harness" / relative).write_text("fixture\n")
+            entries = [{"library": name, "libraryVersion": version} for name, version in
+                       (entry.split(":") for entry in compare.LIBRARY_SETS["major"])]
+            (root / "harness/configs").mkdir()
+            (root / "harness/configs/conf.json").write_text(json.dumps(entries))
+            library = deployment / "state/home/.openmodelica/libraries/Test"
+            library.mkdir(parents=True)
+            (library / "package.mo").write_text("package Test end Test;\n")
+            result = subprocess.run([sys.executable, str(deployment / "compare.py"), "--repo", str(repo),
+                                     "--candidate", "feature", "--candidate-remote", str(fork),
+                                     "--baseline", "merge-base", "--library-set", "major",
+                                     "--name", "fork", "--prepare-only"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            settings = json.loads((deployment / "state/comparisons/fork/manifest.json").read_text())["settings"]
+            self.assertEqual(settings["revisions"], {"baseline": base, "candidate": feature})
+            self.assertEqual(len(settings["libraries"]), len(compare.LIBRARY_SETS["major"]))
+
     def test_input_and_verification_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
             original, original_state = compare.RESULTS, compare.STATE

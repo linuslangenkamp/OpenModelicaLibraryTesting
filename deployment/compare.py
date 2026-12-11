@@ -28,6 +28,15 @@ SOLVERS = {
     "dassl": "-s=dassl",
     "ida": "-s=ida",
 }
+# Major libraries with many nonlinear/linear systems; references where the config has them.
+LIBRARY_SETS = {
+    "major": ["Modelica:4.1.0", "ModelicaTest:4.1.0", "Buildings:master", "IBPSA:master",
+              "AixLib:default", "IDEAS:master", "BuildingSystems:master", "ThermoPower:default",
+              "ThermoSysPro:master", "ClaRa:main", "ThermofluidStream:main", "TransiEnt:master",
+              "PowerGrids:develop", "OpenIPSL:master", "PowerSystems:master", "Dynawo:master",
+              "ScalableTestSuite:master", "Chemical:master", "Physiolibrary:default",
+              "HelmholtzMedia:main"],
+}
 CMAKE = ["-DCMAKE_BUILD_TYPE=Release", "-DOM_ENABLE_GUI_CLIENTS=OFF",
          "-DOM_ENABLE_OMSIMULATOR=OFF", "-DOM_OMC_ENABLE_CPP_RUNTIME=OFF"]
 
@@ -97,17 +106,21 @@ def identifier(value):
     return value
 
 
+MAX_JOBS = max(8, os.cpu_count() or 1)
+
+
 def jobs(value):
     number = int(value)
-    if not 1 <= number <= 8:
-        raise argparse.ArgumentTypeError("use 1 to 8 jobs")
+    if not 1 <= number <= MAX_JOBS:
+        raise argparse.ArgumentTypeError(f"use 1 to {MAX_JOBS} jobs")
     return number
 
 
 def select_config(args):
     entries = json.loads(args.config.read_text())
     selected = []
-    for request in args.library or ["Modelica:4.1.0", "Buildings:master"]:
+    requests = [request for name in args.library_set for request in LIBRARY_SETS[name]] + (args.library or [])
+    for request in requests or ["Modelica:4.1.0", "Buildings:master"]:
         library, separator, version = request.partition(":")
         found = [entry for entry in entries if entry["library"] == library and
                  (not separator or str(entry.get("libraryVersion") or "default") == version)]
@@ -359,8 +372,11 @@ def report(manifest, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, help="local OpenModelica Git checkout")
-    parser.add_argument("--baseline", default="origin/master")
+    parser.add_argument("--baseline", default="origin/master",
+                        help="branch or commit; 'merge-base' uses the candidate's merge base with origin/master")
     parser.add_argument("--candidate", help="branch, commit, or fetched PR ref")
+    parser.add_argument("--candidate-remote", metavar="URL",
+                        help="fetch --candidate (a branch) from this repository, e.g. a fork")
     parser.add_argument("--candidate-worktree", action="store_true", help="freeze tracked worktree changes at HEAD")
     parser.add_argument("--include-file", action="append", default=[], help="explicit untracked candidate file, relative to --repo")
     parser.add_argument("--defaults", action="store_true", help="use default solver/backend/optimization settings on both builds")
@@ -371,13 +387,15 @@ def main():
     parser.add_argument("--build-root", type=Path, help="compiler clones/builds (default: comparison state directory)")
     parser.add_argument("--library", action="append", metavar="NAME:VERSION",
                         help="repeatable; default: Modelica:4.1.0 and Buildings:master")
+    parser.add_argument("--library-set", action="append", default=[], choices=sorted(LIBRARY_SETS),
+                        help="predefined library list, combined with --library")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/conf.json")
     parser.add_argument("--solvers", default="cvode,gbode-radauIIA3", help="comma-separated preset names")
     parser.add_argument("--solver", action="append", default=[], metavar="NAME=FLAGS", help="add a custom solver configuration")
     parser.add_argument("--compiler-flags", default="--simCodeTarget=C")
     parser.add_argument("--runtime-flags", default="", help="append to every solver configuration")
     parser.add_argument("--cmake-arg", action="append", default=[], help="extra CMake argument; use --cmake-arg=-D...")
-    parser.add_argument("--jobs", type=jobs, default=2, help="parallel model tests (1–8)")
+    parser.add_argument("--jobs", type=jobs, default=2, help=f"parallel model tests (1–{MAX_JOBS})")
     parser.add_argument("--build-jobs", type=jobs, default=8)
     parser.add_argument("--build-timeout", type=float, default=7200, help="seconds per build/setup command")
     parser.add_argument("--run-timeout", type=float, default=86400, help="seconds per library-test job")
@@ -391,6 +409,8 @@ def main():
         args.candidate = "HEAD"
     elif args.include_file:
         parser.error("--include-file requires --candidate-worktree")
+    if args.candidate_remote and (args.candidate_worktree or not args.candidate):
+        parser.error("--candidate-remote requires --candidate BRANCH")
     if args.defaults:
         if args.solver or args.runtime_flags or args.compiler_flags not in ("", "--simCodeTarget=C"):
             parser.error("--defaults cannot be combined with custom compiler/runtime flags")
@@ -440,6 +460,7 @@ def main():
     revisions = {}
     requested = {"repo": str(args.repo.resolve()) if args.repo else None,
                  "baseline": args.baseline, "candidate": args.candidate,
+                 "candidate_remote": args.candidate_remote,
                  "candidate_worktree": args.candidate_worktree}
     saved = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
     if saved and not args.resume:
@@ -448,8 +469,18 @@ def main():
         args.repo = args.repo.resolve()
         if args.fetch and not args.resume:
             run(["git", "-C", args.repo, "fetch", "origin"], directory / "fetch.log", args.build_timeout)
-        revisions = saved["settings"]["revisions"] if args.resume and saved else {label: output(["git", "-C", args.repo, "rev-parse", "--verify", ref + "^{commit}"])
-                     for label, ref in (("baseline", args.baseline), ("candidate", args.candidate))}
+        candidate = args.candidate
+        if args.candidate_remote and not args.resume:
+            candidate = f"refs/compare/{args.name}/candidate"
+            run(["git", "-C", args.repo, "fetch", "--no-tags", args.candidate_remote,
+                 f"+refs/heads/{args.candidate}:{candidate}"], directory / "fetch.log", args.build_timeout)
+        if args.resume and saved:
+            revisions = saved["settings"]["revisions"]
+        else:
+            revisions = {"candidate": output(["git", "-C", args.repo, "rev-parse", "--verify", candidate + "^{commit}"])}
+            baseline = (["merge-base", "origin/master", revisions["candidate"]] if args.baseline == "merge-base"
+                        else ["rev-parse", "--verify", args.baseline + "^{commit}"])
+            revisions = {"baseline": output(["git", "-C", args.repo, *baseline]), **revisions}
     snapshot = snapshot_worktree(args, directory, args.resume and saved is not None) if args.candidate_worktree else None
     if revisions and len(set(revisions.values())) == 1 and not snapshot:
         raise ValueError("baseline and candidate resolve to the same commit; commit the candidate changes first")
@@ -475,6 +506,8 @@ def main():
         save(manifest_path, manifest)
     config = directory / "libraries.json"
     save(config, entries)
+    if (STATE / "setup.complete").is_file():
+        inputs(entries)  # missing libraries or references fail here, before the builds
     if args.prepare_only:
         fingerprint = inputs(entries)
         if "inputs_sha256" in manifest and manifest["inputs_sha256"] != fingerprint:

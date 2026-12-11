@@ -198,6 +198,39 @@ omits unusable references only from its temporary config, allowing the existing
 
 ## Compare two compiler revisions
 
+### Fork branch against master (server)
+
+Compare a branch of a fork with the master commit it is based on, over the
+major libraries, with the default solver:
+
+```sh
+git pull                                   # this deployment branch
+deployment/compare.py --repo ../OpenModelica --fetch \
+  --candidate unified/scalings \
+  --candidate-remote https://github.com/linuslangenkamp/OpenModelica.git \
+  --baseline merge-base --library-set major --solvers default \
+  --name scaling --build-jobs 16 --jobs 16 --prepare-only
+deployment/compare.py --repo ../OpenModelica \
+  --candidate unified/scalings \
+  --candidate-remote https://github.com/linuslangenkamp/OpenModelica.git \
+  --baseline merge-base --library-set major --solvers default \
+  --name scaling --build-jobs 16 --jobs 16 --resume
+```
+
+- `--candidate-remote URL` fetches the branch into
+  `refs/compare/NAME/candidate` of `--repo`; the checkout itself is not changed.
+- `--baseline merge-base` uses the merge base of the candidate with
+  `origin/master`, so both builds differ only by the candidate's commits.
+  `--fetch` updates `origin` first.
+- `--library-set major` selects the libraries in `LIBRARY_SETS["major"]` of
+  `compare.py`; add more with `--library NAME:VERSION`.
+- `--prepare-only` pins the commits and checks that libraries and references
+  are installed, in seconds. The second command builds both compilers and
+  runs the models; repeat it after an interruption.
+- `--jobs` and `--build-jobs` accept up to the number of CPUs (at least 8).
+- Results: `deployment/results/comparisons/NAME/summary.md`,
+  `libraries.csv` and `models.csv`.
+
 To compare clean master with **uncommitted unified-scaling changes**, snapshot
 the candidate without changing the source checkout or its index:
 

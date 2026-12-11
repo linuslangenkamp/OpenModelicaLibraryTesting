@@ -711,7 +711,10 @@ for (library,conf) in configs:
   if conf.get("fmi") and fmisimulatorversion:
     conf["libraryVersionRevision"] = conf["libraryVersionRevision"] + " " + fmisimulatorversion.decode("ascii")
     conf["libraryLastChange"] = conf["libraryLastChange"] + " " + fmisimulatorversion.decode("ascii")
-  res=omc.sendExpression('{c for c guard isExperiment(c) and not regexBool(typeNameString(x), "^Modelica_Synchronous\\.WorkInProgress") in getClassNames(%s, recursive=true)}' % library)
+  # Without guard: master omc no longer has the MetaModelica grammar.
+  names=omc.sendExpression('getClassNames(%s, recursive=true)' % library)
+  experiments=omc.sendExpression('{isExperiment(c) for c in getClassNames(%s, recursive=true)}' % library)
+  res=[c for c, experiment in zip(names, experiments) if experiment and not c.startswith("Modelica_Synchronous.WorkInProgress")]
   if conf.get("ignoreModelPrefix"):
     if isinstance(conf["ignoreModelPrefix"], list):
       prefixes = conf["ignoreModelPrefix"]
