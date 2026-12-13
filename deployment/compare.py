@@ -237,12 +237,16 @@ def build(args, revision, directory, log, snapshot=None):
                 target = source / path.relative_to(snapshot / "untracked")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, target)
-    unused = ["OMSimulator", "OMSens_Qt", "OMEdit/OMEditLIB/Resources/crml-diagram"]
-    run(["git", "-C", source, "submodule", "deinit", "--force", "--quiet", "--", *unused], log, 600)
+    unused = [p for p in ("OMSimulator", "OMSens_Qt", "OMEdit/OMEditLIB/Resources/crml-diagram")
+              if (source / p).exists()]
+    if unused:
+        run(["git", "-C", source, "submodule", "deinit", "--force", "--quiet", "--", *unused], log, 600)
     for path in unused:
         shutil.rmtree(source / ".git" / "modules" / path, ignore_errors=True)
-    run(["git", "-C", source, "submodule", "update", "--init", "--recursive",
-         f"--jobs={args.build_jobs}", "--", *SUBMODULES], log, args.build_timeout)
+    needed = [p for p in SUBMODULES if (source / p).exists()]
+    if needed:
+        run(["git", "-C", source, "submodule", "update", "--init", "--recursive",
+             f"--jobs={args.build_jobs}", "--", *needed], log, args.build_timeout)
     build_dir = source / "build_cmake"
     run(["cmake", "-S", source, "-B", build_dir, *CMAKE, *args.cmake_arg], log, args.build_timeout)
     run(["cmake", "--build", build_dir, "--target", "install", "--parallel", args.build_jobs],
