@@ -39,6 +39,8 @@ LIBRARY_SETS = {
 }
 CMAKE = ["-DCMAKE_BUILD_TYPE=Release", "-DOM_ENABLE_GUI_CLIENTS=OFF",
          "-DOM_ENABLE_OMSIMULATOR=OFF", "-DOM_OMC_ENABLE_CPP_RUNTIME=OFF"]
+# The CMAKE options above do not need OMSimulator, OMSens_Qt or crml-diagram.
+SUBMODULES = ["OMCompiler/3rdParty", "OMCompiler/Examples/ModelicaTutorial"]
 
 
 def save(path, data):
@@ -235,8 +237,12 @@ def build(args, revision, directory, log, snapshot=None):
                 target = source / path.relative_to(snapshot / "untracked")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, target)
+    unused = ["OMSimulator", "OMSens_Qt", "OMEdit/OMEditLIB/Resources/crml-diagram"]
+    run(["git", "-C", source, "submodule", "deinit", "--force", "--quiet", "--", *unused], log, 600)
+    for path in unused:
+        shutil.rmtree(source / ".git" / "modules" / path, ignore_errors=True)
     run(["git", "-C", source, "submodule", "update", "--init", "--recursive",
-         f"--jobs={args.build_jobs}"], log, args.build_timeout)
+         f"--jobs={args.build_jobs}", "--", *SUBMODULES], log, args.build_timeout)
     build_dir = source / "build_cmake"
     run(["cmake", "-S", source, "-B", build_dir, *CMAKE, *args.cmake_arg], log, args.build_timeout)
     run(["cmake", "--build", build_dir, "--target", "install", "--parallel", args.build_jobs],
