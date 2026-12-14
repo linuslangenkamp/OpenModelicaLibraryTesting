@@ -41,6 +41,9 @@ CMAKE = ["-DCMAKE_BUILD_TYPE=Release", "-DOM_ENABLE_GUI_CLIENTS=OFF",
          "-DOM_ENABLE_OMSIMULATOR=OFF", "-DOM_OMC_ENABLE_CPP_RUNTIME=OFF"]
 # The CMAKE options above do not need OMSimulator, OMSens_Qt or crml-diagram.
 SUBMODULES = ["OMCompiler/3rdParty", "OMCompiler/Examples/ModelicaTutorial"]
+# Files that change model results; a change prevents --resume.
+HARNESS = ("deployment/run.sh", "deployment/setup.sh", "test.py", "testmodel.py", "shared.py",
+           "omcommon.py", "report.py", "library.html.tpl", "overview.html.tpl")
 
 
 def save(path, data):
@@ -501,10 +504,7 @@ def main():
                 "libraries": entries, "solvers": solvers,
                 "compiler_flags": args.compiler_flags, "runtime_flags": args.runtime_flags,
                 "cmake": CMAKE + args.cmake_arg, "build_root": str(build_root), "jobs": args.jobs,
-                "harness": digest((path, ROOT / path) for path in
-                                  ("deployment/run.sh", "deployment/setup.sh", "deployment/compare.py",
-                                   "test.py", "testmodel.py", "shared.py", "omcommon.py", "report.py",
-                                   "library.html.tpl", "overview.html.tpl"))}
+                "harness": digest((path, ROOT / path) for path in HARNESS)}
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
         if not args.resume:
