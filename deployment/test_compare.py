@@ -103,11 +103,8 @@ install(PROGRAMS omc DESTINATION bin)
             self.assertIn("--resume", calls[3])
             self.assertEqual(len({call[call.index("--work-dir")+1] for call in calls}), 4)
             self.assertTrue(any("radauIIA3" in value for call in calls for value in call))
-            caches = [json.loads(Path(call[call.index("--config")+1]).read_text())[0]["modelCache"] for call in calls]
-            self.assertEqual(caches[0], caches[1])
-            self.assertEqual(caches[2], caches[3])
-            self.assertEqual(caches[3], caches[4])
-            self.assertNotEqual(caches[0], caches[2])
+            configs = [json.loads(Path(call[call.index("--config")+1]).read_text())[0] for call in calls]
+            self.assertFalse(any("modelCache" in config for config in configs))
             with (destination / "models.csv").open() as handle:
                 rows = list(csv.DictReader(handle))
             repaired = next(row for row in rows if row["model"] == "Modelica.Repaired")

@@ -319,8 +319,7 @@ def report(manifest, destination):
     libraries = []
     summary = ["# Compiler comparison", "", "Exact inputs and commands: `manifest.json`.", "",
                "Times are seconds. Speedup uses only models simulated by both versions; "
-               "timeout costs remain in total execution time. Each model is translated and compiled once per "
-               "compiler revision; later solvers reuse that build and report zero compilation time.", "",
+               "timeout costs remain in total execution time. Each solver run translates and compiles its own models.", "",
                "| Solver | Models before/after | Simulate before/after | Verify before/after | "
                "Common completions | Simulation speedup | Total execution before/after (s) |",
                "|---|---:|---:|---:|---:|---:|---:|"]
@@ -553,10 +552,12 @@ def main():
         raise ValueError("installed library sources or references changed; use a new --name")
     manifest["inputs_sha256"] = snapshot
     save(manifest_path, manifest)
+    # Kept model builds of earlier versions grew to the size of all built models.
+    shutil.rmtree(directory / "model-cache", ignore_errors=True)
     try:
         for label in ("baseline", "candidate"):
             model_config = directory / (label + "-libraries.json")
-            save(model_config, [dict(entry, modelCache=str(directory / "model-cache" / label)) for entry in entries])
+            save(model_config, entries)
             for solver, flags in solvers.items():
                 name = f"{args.name}-{label}-{solver}"
                 if name in manifest["completed"]:
