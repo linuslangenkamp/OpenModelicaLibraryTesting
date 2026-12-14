@@ -251,6 +251,10 @@ def build(args, revision, directory, log, snapshot=None):
     run(["cmake", "-S", source, "-B", build_dir, *CMAKE, *args.cmake_arg], log, args.build_timeout)
     run(["cmake", "--build", build_dir, "--target", "install", "--parallel", args.build_jobs],
         log, args.build_timeout)
+    # The build tree is about 25 GB; the comparison only runs the installed omc.
+    for item in build_dir.iterdir():
+        if item.name != "install_cmake":
+            shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
     return compiler(build_dir / "install_cmake/bin/omc")
 
 
