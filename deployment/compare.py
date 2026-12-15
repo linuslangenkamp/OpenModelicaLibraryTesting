@@ -417,6 +417,8 @@ def main():
     parser.add_argument("--run-timeout", type=float, default=86400, help="seconds per library-test job")
     parser.add_argument("--name", type=identifier, help="result prefix; required for resume/report-only")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--new-candidate", action="store_true",
+                        help="with --resume: build and run --candidate again, keep the baseline results")
     parser.add_argument("--report-only", action="store_true")
     args = parser.parse_args()
     if args.candidate_worktree:
@@ -431,6 +433,8 @@ def main():
         if args.solver or args.runtime_flags or args.compiler_flags not in ("", "--simCodeTarget=C"):
             parser.error("--defaults cannot be combined with custom compiler/runtime flags")
         args.solvers, args.compiler_flags = "default", ""
+    if args.new_candidate and (not args.resume or not args.repo or not args.candidate or args.candidate_worktree):
+        parser.error("--new-candidate requires --resume, --repo and --candidate")
     if (args.resume or args.report_only) and not args.name:
         parser.error("--resume/--report-only requires --name")
     if min(args.build_timeout, args.run_timeout) <= 0:
@@ -486,12 +490,15 @@ def main():
         if args.fetch and not args.resume:
             run(["git", "-C", args.repo, "fetch", "origin"], directory / "fetch.log", args.build_timeout)
         candidate = args.candidate
-        if args.candidate_remote and not args.resume:
+        if args.candidate_remote and (not args.resume or args.new_candidate):
             candidate = f"refs/compare/{args.name}/candidate"
             run(["git", "-C", args.repo, "fetch", "--no-tags", args.candidate_remote,
                  f"+refs/heads/{args.candidate}:{candidate}"], directory / "fetch.log", args.build_timeout)
         if args.resume and saved:
             revisions = saved["settings"]["revisions"]
+            if args.new_candidate:
+                revisions = {**revisions, "candidate": output(
+                    ["git", "-C", args.repo, "rev-parse", "--verify", candidate + "^{commit}"])}
         else:
             revisions = {"candidate": output(["git", "-C", args.repo, "rev-parse", "--verify", candidate + "^{commit}"])}
             baseline = (["merge-base", "origin/master", revisions["candidate"]] if args.baseline == "merge-base"
@@ -509,6 +516,16 @@ def main():
         manifest = json.loads(manifest_path.read_text())
         if not args.resume:
             raise ValueError(f"comparison {args.name} exists; use --resume or a new --name")
+        if args.new_candidate:
+            manifest["settings"]["revisions"] = revisions
+            manifest["compilers"].pop("candidate", None)
+            prefix = f"{args.name}-candidate-"
+            manifest["completed"] = [name for name in manifest["completed"] if not name.startswith(prefix)]
+            shutil.rmtree(build_root / "candidate", ignore_errors=True)
+            for solver in solvers:
+                shutil.rmtree(directory / "work" / (prefix + solver), ignore_errors=True)
+                shutil.rmtree(RESULTS / (prefix + solver), ignore_errors=True)
+            save(manifest_path, manifest)
         if manifest["settings"] != settings:
             raise ValueError("comparison inputs/settings changed; use a new --name")
     else:
